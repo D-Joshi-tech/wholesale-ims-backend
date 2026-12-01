@@ -75,8 +75,9 @@ class GoogleAuthRequest(BaseModel):
     credential: str  # Google ID token credential
     client_id: str | None = None
 
-class DevLoginRequest(BaseModel):
+class LoginRequest(BaseModel):
     email: str
+    password: str
 
 class AuthResponse(BaseModel):
     access_token: str
@@ -87,12 +88,21 @@ class UserCreate(BaseModel):
     email: str
     name: str | None = None
     role: Literal["admin", "manager", "viewer"] = "viewer"
+    password: str | None = None
     is_allowed: bool = True
 
 class UserUpdate(BaseModel):
     name: str | None = None
     role: Literal["admin", "manager", "viewer"] | None = None
     is_allowed: bool | None = None
+
+class AdminPasswordReset(BaseModel):
+    new_password: str = Field(min_length=6)
+
+class PasswordChangeRequest(BaseModel):
+    old_password: str
+    new_password: str = Field(min_length=6)
+
 
 class UserRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)

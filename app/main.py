@@ -13,10 +13,12 @@ from .database import Base, get_db, get_engine
 from .models import Product, Party, Purchase, PurchaseLine, Sale, SaleLine, StockMovement, User
 from .schemas import (
     ProductCreate, ProductRead, PartyCreate, PartyRead, PurchaseCreate, SaleCreate,
-    GoogleAuthRequest, DevLoginRequest, AuthResponse, UserCreate, UserUpdate, UserRead
+    GoogleAuthRequest, LoginRequest, AuthResponse, UserCreate, UserUpdate, UserRead,
+    AdminPasswordReset, PasswordChangeRequest
 )
 from .auth import (
-    get_current_user, require_role, create_access_token, verify_google_id_token
+    get_current_user, require_role, create_access_token, verify_google_id_token,
+    hash_password, verify_password
 )
 from .embeddings import embed_text, product_text, preload_model
 
@@ -36,13 +38,15 @@ async def lifespan(app: FastAPI):
                 ON products USING hnsw (embedding vector_cosine_ops)
                 WITH (m = 16, ef_construction = 64)
             """))
+            initial_pwhash = hash_password("Admin@IMS2026!")
             await conn.execute(text("""
-                INSERT INTO users (email, name, role, is_allowed)
-                VALUES ('dhyeyjoshi007@gmail.com', 'Dhyey Joshi', 'admin', TRUE)
-                ON CONFLICT (email) DO NOTHING
-            """))
+                INSERT INTO users (email, name, role, is_allowed, password_hash)
+                VALUES ('dhyeyjoshi007@gmail.com', 'Dhyey Joshi', 'admin', TRUE, :pwhash)
+                ON CONFLICT (email) DO UPDATE SET password_hash = COALESCE(users.password_hash, :pwhash), role = 'admin', is_allowed = TRUE
+            """), {"pwhash": initial_pwhash})
     except Exception as e:
         print(f"Database connection/startup note (ensure cloud DB is configured): {e}")
+
 
     # 2. Preload embedding model
     try:
@@ -185,37 +189,44 @@ async def auth_google(req: GoogleAuthRequest, db: AsyncSession = Depends(get_db)
     return AuthResponse(access_token=token, user=UserRead.model_validate(user))
 
 
-@app.post("/api/auth/dev-login", response_model=AuthResponse)
-async def auth_dev_login(req: DevLoginRequest, db: AsyncSession = Depends(get_db)):
-    """Fallback sign-in for testing or initial admin setup."""
+@app.post("/api/auth/login", response_model=AuthResponse)
+async def auth_login(req: LoginRequest, db: AsyncSession = Depends(get_db)):
+    """Authenticates user with email and password, checks whitelist status, and issues session JWT."""
     email = req.email.strip().lower()
     res = await db.execute(select(User).where(User.email == email))
     user = res.scalar_one_or_none()
 
     initial_admin = os.getenv("INITIAL_ADMIN_EMAIL", "dhyeyjoshi007@gmail.com").strip().lower()
     if not user and email == initial_admin:
-        user = User(
-            email=email,
-            name="Admin",
-            role="admin",
-            is_allowed=True,
-            last_login=datetime.utcnow(),
-        )
-        db.add(user)
-        await db.commit()
-        await db.refresh(user)
+        # Seed initial admin if logging in with default password
+        if req.password == "Admin@IMS2026!":
+            user = User(
+                email=email,
+                name="Dhyey Joshi",
+                role="admin",
+                is_allowed=True,
+                password_hash=hash_password(req.password),
+                last_login=datetime.utcnow(),
+            )
+            db.add(user)
+            await db.commit()
+            await db.refresh(user)
+        else:
+            raise HTTPException(status_code=401, detail="Invalid email or password.")
 
-    if not user:
-        raise HTTPException(
-            status_code=403,
-            detail=f"Access Denied: {email} is not in the authorized whitelist.",
-        )
+    if not user or not user.is_allowed:
+        raise HTTPException(status_code=401, detail="Invalid email or password.")
 
-    if not user.is_allowed:
-        raise HTTPException(
-            status_code=403,
-            detail="Access Denied: Account is suspended.",
-        )
+    # Check password
+    if not user.password_hash:
+        if email == initial_admin and req.password == "Admin@IMS2026!":
+            user.password_hash = hash_password(req.password)
+            await db.commit()
+        else:
+            raise HTTPException(status_code=401, detail="Password not configured. Contact administrator.")
+
+    if not verify_password(req.password, user.password_hash):
+        raise HTTPException(status_code=401, detail="Invalid email or password.")
 
     user.last_login = datetime.utcnow()
     await db.commit()
@@ -229,6 +240,21 @@ async def auth_dev_login(req: DevLoginRequest, db: AsyncSession = Depends(get_db
 async def auth_me(current_user: User = Depends(get_current_user)):
     """Returns the authenticated user's profile."""
     return UserRead.model_validate(current_user)
+
+
+@app.post("/api/auth/change-password")
+async def change_password(
+    req: PasswordChangeRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Allows current authenticated user to change their password."""
+    if not current_user.password_hash or not verify_password(req.old_password, current_user.password_hash):
+        raise HTTPException(status_code=400, detail="Current password incorrect.")
+
+    current_user.password_hash = hash_password(req.new_password)
+    await db.commit()
+    return {"status": "success", "message": "Password updated successfully."}
 
 
 # -------------------------------------------------------------------
@@ -250,17 +276,19 @@ async def add_user(
     db: AsyncSession = Depends(get_db),
     admin_user: User = Depends(require_role(["admin"])),
 ):
-    """Add a new allowed email to the whitelist (Admin only)."""
+    """Add a new allowed email and initial password to the whitelist (Admin only)."""
     clean_email = req.email.strip().lower()
     existing = await db.scalar(select(User).where(User.email == clean_email))
     if existing:
         raise HTTPException(status_code=400, detail="User with this email already exists")
 
+    init_pw = req.password if req.password and req.password.strip() else "Welcome@IMS2026!"
     new_user = User(
         email=clean_email,
         name=req.name.strip() if req.name else None,
         role=req.role,
         is_allowed=req.is_allowed,
+        password_hash=hash_password(init_pw),
     )
     db.add(new_user)
     await db.commit()
@@ -295,6 +323,23 @@ async def update_user(
     return UserRead.model_validate(target_user)
 
 
+@app.post("/api/users/{user_id}/reset-password")
+async def admin_reset_password(
+    user_id: int,
+    req: AdminPasswordReset,
+    db: AsyncSession = Depends(get_db),
+    admin_user: User = Depends(require_role(["admin"])),
+):
+    """Admin resets a user's password."""
+    target_user = await db.get(User, user_id)
+    if not target_user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    target_user.password_hash = hash_password(req.new_password)
+    await db.commit()
+    return {"status": "success", "message": f"Password reset for {target_user.email}."}
+
+
 @app.delete("/api/users/{user_id}")
 async def delete_user(
     user_id: int,
@@ -312,6 +357,7 @@ async def delete_user(
     await db.delete(target_user)
     await db.commit()
     return {"status": "deleted", "id": user_id}
+
 
 
 # -------------------------------------------------------------------

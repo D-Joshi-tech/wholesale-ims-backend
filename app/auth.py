@@ -2,8 +2,11 @@ import os
 import json
 import urllib.request
 import urllib.error
+import hashlib
+import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Optional, List
+
 import jwt
 from fastapi import Depends, HTTPException, status, Request
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
@@ -39,6 +42,26 @@ def decode_access_token(token: str) -> Optional[dict]:
         return payload
     except Exception:
         return None
+
+
+def hash_password(password: str) -> str:
+    """Hash password using PBKDF2-HMAC-SHA256 with a unique random salt (600,000 rounds)."""
+    salt = secrets.token_hex(16)
+    key = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 600000)
+    return f"{salt}${key.hex()}"
+
+
+def verify_password(plain_password: str, hashed_password: Optional[str]) -> bool:
+    """Verify plain password against PBKDF2 hashed password with constant-time comparison."""
+    if not hashed_password or "$" not in hashed_password:
+        return False
+    try:
+        salt, key_hex = hashed_password.split("$", 1)
+        key = hashlib.pbkdf2_hmac("sha256", plain_password.encode("utf-8"), salt.encode("utf-8"), 600000)
+        return secrets.compare_digest(key.hex(), key_hex)
+    except Exception:
+        return False
+
 
 
 async def verify_google_id_token(credential: str) -> dict:
